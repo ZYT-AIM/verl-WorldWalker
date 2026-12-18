@@ -32,6 +32,7 @@ import logging
 import os
 import random
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -256,6 +257,7 @@ class AgentLoopBase(ABC):
         self.processor = processor
         self.dataset_cls = dataset_cls
         self.data_config = data_config.config
+        self.trajectory_info: dict[str, Any] = {}
         self.apply_chat_template_kwargs = self.data_config.get("apply_chat_template_kwargs", {})
         self.mm_processor_kwargs = self.data_config.get("mm_processor_kwargs", {})
         # Continuous Token is the only rollout tokenization path for agent loops.
@@ -516,6 +518,7 @@ class AgentLoopWorker:
         self.llm_client = llm_client
         self.teacher_client = teacher_client
         self.reward_loop_worker_handles = reward_loop_worker_handles
+        self._agent_loop_semaphores: dict[str, asyncio.Semaphore] = {}
 
         rollout_config, model_config = config.actor_rollout_ref.rollout, config.actor_rollout_ref.model
         self.rollout_config: RolloutConfig = omega_conf_to_dataclass(rollout_config)
@@ -697,19 +700,33 @@ class AgentLoopWorker:
             )
 
             agent_loop_config = _agent_loop_registry[agent_name]
-            agent_loop = hydra.utils.instantiate(
-                config=agent_loop_config,
-                trainer_config=DictConfigWrap(config=self.config),
-                server_manager=self.llm_client,
-                tokenizer=self.tokenizer,
-                processor=self.processor,
-                hf_model_type=self.hf_model_type,
-                dataset_cls=self.dataset_cls,
-                data_config=DictConfigWrap(self.config.data),
-                tools=ToolListWrap(self.tools),
-            )
-            output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-            return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
+            limit = agent_loop_config.get("max_concurrent_episodes")
+            admission = nullcontext()
+            if limit is not None:
+                if type(limit) is not int or limit < 1:
+                    raise ValueError("max_concurrent_episodes must be a positive integer or null")
+                admission = self._agent_loop_semaphores.setdefault(agent_name, asyncio.Semaphore(limit))
+            if "max_concurrent_episodes" in agent_loop_config:
+                # Worker admission metadata is not an AgentLoop constructor argument.
+                agent_loop_config = {k: v for k, v in agent_loop_config.items() if k != "max_concurrent_episodes"}
+
+            # Bound construction as well as runtime/postprocessing. A gate inside run()
+            # would still construct every queued episode (including private tokenizers).
+            async with admission:
+                agent_loop = hydra.utils.instantiate(
+                    config=agent_loop_config,
+                    trainer_config=DictConfigWrap(config=self.config),
+                    server_manager=self.llm_client,
+                    tokenizer=self.tokenizer,
+                    processor=self.processor,
+                    hf_model_type=self.hf_model_type,
+                    dataset_cls=self.dataset_cls,
+                    data_config=DictConfigWrap(self.config.data),
+                    tools=ToolListWrap(self.tools),
+                )
+                agent_loop.trajectory_info = dict(trajectory)
+                output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+                return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
 
     def _pad_token_ids(
         self,

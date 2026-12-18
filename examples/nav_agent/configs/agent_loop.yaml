@@ -1,0 +1,15 @@
+- name: nav_pi_agent
+  _target_: verl.experimental.nav_agent.nav_pi_agent_loop.NavPiAgentLoop
+  model_id: ${oc.env:WORLDWALKER_START_MODEL,''}
+  max_concurrent_episodes: ${oc.decode:${oc.env:NAV_MAX_CONCURRENT_EPISODES,2}}
+  gateway_url: ${oc.env:NAV_GATEWAY_URL}
+  controller_model_url: ${oc.env:NAV_CONTROLLER_MODEL_URL}
+  reward_type: ${oc.env:NAV_REWARD_TYPE,SR}
+  archive_contents: ${oc.env:NAV_SAVE_CONTENTS,native}
+  validation_archive_contents: ${oc.env:NAV_VALIDATION_SAVE_CONTENTS,${oc.env:NAV_SAVE_CONTENTS,native}}
+  context_window: 131072
+  max_tool_calls: 50
+  max_new_tokens: ${oc.env:NAV_MAX_NEW_TOKENS,16384}
+  episode_timeout: ${oc.env:NAV_EPISODE_TIMEOUT,0}
+  request_timeout: 60
+  chat_template_path: examples/nav_agent/configs/qwen35_preserve_thinking.jinja
