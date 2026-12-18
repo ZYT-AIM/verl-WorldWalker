@@ -1,3 +1,6 @@
 [submodule "recipe"]
 	path = recipe
 	url = https://github.com/verl-project/verl-recipe.git
+[submodule "WorldWalker-Harness"]
+	path = WorldWalker-Harness
+	url = ../WorldWalker.git
