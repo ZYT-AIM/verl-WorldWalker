@@ -61,6 +61,10 @@ except ImportError:
             return _raise
 
     tq = _MockTQ()
+else:
+    from verl.utils.transferqueue_compat import patch_transferqueue_handshake
+
+    patch_transferqueue_handshake()
 
 
 from verl.utils import tensordict_utils as tu
@@ -115,7 +119,9 @@ def _get_async_bridge_loop() -> asyncio.AbstractEventLoop:
 
         # lazy init the event loop & thread
         ready = threading.Event()
-        loop = asyncio.new_event_loop()
+        # Ray's async actors may install uvloop. Keep queue sockets on a dedicated
+        # selector loop instead of mixing their FD lifecycle with HTTP transports.
+        loop = asyncio.SelectorEventLoop()
         thread = threading.Thread(
             target=_run_event_loop_forever,
             args=(loop, ready),
@@ -147,6 +153,18 @@ def _run_async_in_temp_loop(async_func: Callable[..., Any], *args, **kwargs) -> 
     return future.result()
 
 
+async def async_transfer_queue_call(async_func: Callable[..., Any], *args, **kwargs) -> Any:
+    """Run queue I/O on its persistent loop without blocking an async actor."""
+    loop = _get_async_bridge_loop()
+    coroutine = async_func(*args, **kwargs)
+    try:
+        future = asyncio.run_coroutine_threadsafe(coroutine, loop)
+    except RuntimeError:
+        coroutine.close()
+        raise
+    return await asyncio.wrap_future(future)
+
+
 def _find_meta(*args, **kwargs):
     for arg in args:
         if isinstance(arg, BatchMeta | KVBatchMeta):
@@ -167,7 +185,29 @@ async def _async_meta_to_realdata(meta: BatchMeta | KVBatchMeta) -> TensorDict:
         return empty_td
 
     tq_client = tq.get_client()
-    tensordict = await tq_client.async_get_data(meta)
+    # Model-parallel ranks fetch the same DP batch independently. For long
+    # multimodal trajectories, fetching hundreds of samples at once can saturate
+    # the storage links beyond a single GET's deadline. Bound each transfer,
+    # then restore the original batch before invoking the worker method.
+    max_get_batch_size = 64
+    if meta.size <= max_get_batch_size:
+        tensordict = await tq_client.async_get_data(meta)
+    else:
+        chunks = []
+        for start in range(0, meta.size, max_get_batch_size):
+            chunk = meta.select_samples(list(range(start, min(start + max_get_batch_size, meta.size))))
+            chunks.append(await tq_client.async_get_data(chunk))
+        # A field with optional tensors may be packed as a tensor in one chunk
+        # and NonTensorStack in another. Match the full batch's non-tensor form.
+        for key in chunks[0].keys():
+            values = [part.get(key) for part in chunks]
+            if any(isinstance(value, NonTensorStack) for value in values) and any(
+                isinstance(value, torch.Tensor) for value in values
+            ):
+                for part, value in zip(chunks, values, strict=True):
+                    if isinstance(value, torch.Tensor):
+                        tu.assign_non_tensor_stack(part, key, list(value.unbind()))
+        tensordict = tu.concat_tensordict(chunks)
 
     for key, val in meta_info.items():
         if isinstance(val, (NonTensorData | NonTensorStack)):
