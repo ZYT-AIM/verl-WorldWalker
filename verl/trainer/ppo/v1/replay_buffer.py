@@ -148,6 +148,7 @@ class ReplayBuffer:
         gen_batch_size: int | None = None,
         max_inflight_gen_batches: int = 1,
         sync_refill_failed_groups: bool = False,
+        worker_health_fn=None,
     ):
         self.trainer_mode = trainer_mode
         self.trainer_config = trainer_config
@@ -161,6 +162,7 @@ class ReplayBuffer:
         self.gen_batch_size = gen_batch_size
         self.max_inflight_gen_batches = max_inflight_gen_batches
         self.sync_refill_failed_groups = sync_refill_failed_groups
+        self.worker_health_fn = worker_health_fn
 
         if self.max_off_policy_threshold is not None:
             assert isinstance(self.max_off_policy_threshold, int) and self.max_off_policy_threshold > 0, (
@@ -208,6 +210,8 @@ class ReplayBuffer:
         self.prompt_global_steps.clear()
 
         data = tq.kv_list()
+        if self.worker_health_fn is not None and self.worker_health_fn(data or {}):
+            data = tq.kv_list()
         if data is None:
             return
 
@@ -504,10 +508,11 @@ class ReplayBuffer:
 
         selected_uids = set(selected_prompt_uids)
         if partition_id != "val" and not any(key.split("_")[0] in selected_uids for key in partition_snapshot):
-            message = "Sync replay buffer selected terminal groups with no materializable trajectories."
-            if not self.sync_refill_failed_groups:
-                message += " Enable trainer.v1.sampler.sync_refill_failed_groups to replace failed groups."
-            raise RuntimeError(message)
+            # A settled agent can legitimately return [] (for example, failure
+            # before its first generation). Consume this finite attempt rather
+            # than retrying indefinitely or inventing a trainable trajectory.
+            eviction_metrics[f"{self._metrics_prefix(partition_id)}/empty_prompt_groups_total"] = len(selected_uids)
+            logger.warning("Skipping %d terminal prompt groups with no trajectories", len(selected_uids))
         return self._materialize_batch(partition_id, selected_prompt_uids, partition_snapshot), eviction_metrics
 
 

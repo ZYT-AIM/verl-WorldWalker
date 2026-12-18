@@ -899,6 +899,7 @@ def process_validation_metrics(
     infos_dict: dict[str, list[Any]],
     seed: int = 42,
     expected_acc_counts: dict[tuple[str, str], int] | None = None,
+    missing_session_metrics: list[str] | None = None,
 ) -> dict[str, dict[str, dict[str, float]]]:
     """
     Process validation metrics into a structured format with statistical analysis.
@@ -916,6 +917,10 @@ def process_validation_metrics(
         expected_acc_counts: Expected session count keyed by ``(data_source, uid)``. For data
             sources that emit ``acc``, failure sessions are included with ``acc=0`` while
             ``acc_success_only`` preserves the metric over materialized sessions.
+        missing_session_metrics: Explicit metric names whose missing sessions count as zero,
+            using ``expected_acc_counts`` as the expected counts. Unlike the legacy ``acc``
+            policy, this also reports all-zero results when every session of a source fails.
+            None or an empty list leaves the existing metric policies unchanged.
 
     Returns:
         A nested dictionary with the structure:
@@ -969,6 +974,20 @@ def process_validation_metrics(
             var2vals["acc_success_only"] = observed_acc
             missing_count = max(expected_count - len(observed_acc), 0)
             var2vals["acc"] = observed_acc + [0.0] * missing_count
+
+    if missing_session_metrics and expected_acc_counts:
+        # This policy is explicit because a missing trajectory is not necessarily
+        # a zero-valued outcome for every task or every diagnostic metric.
+        for (data_source, uid), expected_count in expected_acc_counts.items():
+            var2vals = data_src2uid2var2vals[data_source][uid]
+            for metric in missing_session_metrics:
+                observed = [value for value in var2vals.get(metric, []) if value is not None]
+                if len(observed) > expected_count:
+                    raise ValueError(
+                        f"Validation metric {metric!r} has {len(observed)} values for "
+                        f"{data_source}/{uid}, exceeding expected session count {expected_count}"
+                    )
+                var2vals[metric] = observed + [0.0] * (expected_count - len(observed))
 
     np_mean = np.mean
     np_std = np.std

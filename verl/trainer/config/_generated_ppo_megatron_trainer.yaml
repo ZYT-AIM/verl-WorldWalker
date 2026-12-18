@@ -895,6 +895,7 @@ algorithm:
   lam: 1.0
   adv_estimator: gae
   norm_adv_by_std_in_grpo: true
+  grpo_missing_session_reward: null
   filter_groups:
     _target_: verl.trainer.config.FilterGroupsConfig
     enable: false
@@ -1013,6 +1014,7 @@ trainer:
   device: cuda
   use_v1: true
   v1:
+    validation_missing_session_metrics: []
     trainer_mode: sync
     sync: {}
     colocate_async:

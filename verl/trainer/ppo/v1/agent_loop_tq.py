@@ -18,7 +18,9 @@
 import asyncio
 import logging
 import os
+import time
 from typing import Any
+from uuid import uuid4
 
 import ray
 import torch
@@ -32,7 +34,8 @@ from verl.experimental.agent_loop import (
     get_trajectory_info,
 )
 from verl.utils.ray_utils import auto_await
-from verl.utils.tensordict_utils import list_of_dict_to_tensordict
+from verl.utils.tensordict_utils import concat_tensordict, list_of_dict_to_tensordict
+from verl.utils.transferqueue_utils import async_transfer_queue_call
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
@@ -55,6 +58,22 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
         super().__init__(*args, **kwargs)
         tq.init()
         self.background_tasks = set()
+        self.background_error = None
+
+    def _prompt_done(self, task: asyncio.Task) -> None:
+        self.background_tasks.discard(task)
+        if task.cancelled():
+            self.background_error = "Prompt task was cancelled before publishing its terminal status"
+        elif error := task.exception():
+            self.background_error = repr(error)
+            logger.error(
+                "Prompt task failed before publishing terminal status",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+
+    async def health(self) -> None:
+        if self.background_error is not None:
+            raise RuntimeError(f"Sampler failed to publish prompt status: {self.background_error}")
 
     async def generate_sequences(self, batch: TensorDict) -> None:
         """Spawn agent loop for each sample in the batch without waiting for the results."""
@@ -105,12 +124,12 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 self._run_prompt(prompt, sampling_params, trajectory=trajectory_info[i], trace=trace_this_sample)
             )
             self.background_tasks.add(task)
-            task.add_done_callback(self.background_tasks.discard)
+            task.add_done_callback(self._prompt_done)
 
     async def _run_prompt(self, prompt: dict, sampling_params: dict, trajectory: dict, trace: bool = False) -> None:
         """Spawn multiple agent loops in parallel according to rollout.n or rollout.val_kwargs.n."""
         uid, partition_id = prompt["uid"], "train" if not trajectory["validate"] else "val"
-        await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "running"})
+        await async_transfer_queue_call(tq.async_kv_put, key=uid, partition_id=partition_id, tag={"status": "running"})
         tasks = []
         try:
             # NOTE: user can dynamically adjust n for each sample here, e.g according to task difficulty.
@@ -126,7 +145,12 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             for i in range(n):
                 task = asyncio.create_task(
                     self._run_agent_loop(
-                        run_sampling_params, trajectory=trajectory, trace=trace, session_id=i, **prompt
+                        run_sampling_params,
+                        trajectory=trajectory,
+                        trace=trace,
+                        session_id=i,
+                        _expected_num_sessions=n,
+                        **prompt,
                     )
                 )
                 tasks.append(task)
@@ -143,12 +167,14 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 status = "failure"
             else:
                 status = "finished"
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": status})
+            await async_transfer_queue_call(tq.async_kv_put, key=uid, partition_id=partition_id, tag={"status": status})
         except Exception as e:
             logger.exception(f"Error in _run_prompt: {e}")
             if tasks:
                 await _settle_session_tasks(tasks)
-            await tq.async_kv_put(key=uid, partition_id=partition_id, tag={"status": "failure"})
+            await async_transfer_queue_call(
+                tq.async_kv_put, key=uid, partition_id=partition_id, tag={"status": "failure"}
+            )
 
     async def _agent_loop_postprocess(
         self, output: AgentLoopOutput | list[AgentLoopOutput], validate, **kwargs
@@ -215,6 +241,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                     # spans too many global steps, we need to filter it out.
                     # global_steps: which global steps this sample is from dataloader
                     "global_steps": kwargs["global_steps"],
+                    # Preserve per-prompt __rollout_n__ after _run_prompt resolves it.
+                    "expected_num_sessions": kwargs.get("_expected_num_sessions"),
                     # min_global_steps: start generation model weights version of this trajectory
                     "min_global_steps": field["extra_fields"].get("min_global_steps"),
                     # max_global_steps: end generation model weights version of this trajectory
@@ -222,7 +250,8 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 }
             )
 
-        await tq.async_kv_batch_put(
+        await async_transfer_queue_call(
+            tq.async_kv_batch_put,
             keys=keys,
             fields=list_of_dict_to_tensordict(fields),
             tags=tags,
@@ -234,6 +263,102 @@ class AgentLoopManagerTQ(AgentLoopManager):
     def __init__(self, *args, **kwargs):
         self.agent_loop_workers_class = AgentLoopWorkerTQ
         super().__init__(*args, **kwargs)
+        self._worker_prompts = []
+        self._worker_restarts = []
+        self._health_probes = {}
+        self._health_probe_started = {}
+        self._next_health_check = 0.0
+        self._max_worker_restarts = int(os.getenv("VERL_SAMPLER_MAX_RESTARTS", "3"))
+        if self._max_worker_restarts < 0:
+            raise ValueError("VERL_SAMPLER_MAX_RESTARTS must be non-negative")
+
+    async def _init_agent_loop_workers(self):
+        await super()._init_agent_loop_workers()
+        self._worker_prompts = [{} for _ in self.agent_loop_workers]
+        self._worker_restarts = [0 for _ in self.agent_loop_workers]
+
+    def _recover_worker(self, index: int, metadata: dict) -> bool:
+        """Called only after Ray confirms the old actor is dead, fencing its writes."""
+        if self._worker_restarts[index] >= self._max_worker_restarts:
+            raise RuntimeError(f"Sampler worker {index} exceeded {self._max_worker_restarts} restarts")
+        self._worker_restarts[index] += 1
+        self._health_probes.pop(index, None)
+        self._health_probe_started.pop(index, None)
+        # Do not enable transparent actor-task retries: dispatch returns before its
+        # background episodes settle, and partial queue writes need explicit cleanup.
+        node_ids = [node["NodeID"] for node in ray.nodes() if node["Alive"] and node["Resources"].get("CPU", 0) > 0]
+        if not node_ids:
+            raise RuntimeError("No CPU node is available for sampler recovery")
+        worker = self.agent_loop_workers_class.options(
+            name=f"agent_loop_worker_recovery_{index}_{uuid4().hex[:8]}",
+            max_restarts=0,
+            max_task_retries=0,
+            scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                node_id=node_ids[index % len(node_ids)], soft=True
+            ),
+        ).remote(self.config, self.llm_client, self.teacher_client, self.reward_loop_worker_handles)
+        self.agent_loop_workers[index] = worker
+        # Constructor failure or an unresponsive replacement must stop the job,
+        # rather than leave an apparently healthy trainer polling forever.
+        ray.get(worker.health.remote(), timeout=300)
+        replay = {}
+        for (partition_id, uid), row in list(self._worker_prompts[index].items()):
+            items = metadata.get(partition_id, {})
+            tag = items.get(uid)
+            if tag is None or tag.get("status") not in ("pending", "running"):
+                del self._worker_prompts[index][partition_id, uid]
+                continue
+            partial_keys = [key for key in items if key.split("_", 1)[0] == uid and key != uid]
+            if partial_keys:
+                tq.kv_clear(keys=partial_keys, partition_id=partition_id)
+            # Preserve dispatch version and prompt UID. Retrying must not make old
+            # samples look fresh, nor combine trajectories from different attempts.
+            tq.kv_put(key=uid, partition_id=partition_id, tag={**tag, "status": "pending"})
+            replay.setdefault(partition_id, []).append(row)
+        for rows in replay.values():
+            ray.get(worker.generate_sequences.remote(concat_tensordict(rows).clone()), timeout=300)
+        logger.warning(
+            "Restarted dead sampler worker %d (attempt %d/%d); reissued %d unfinished prompt groups",
+            index,
+            self._worker_restarts[index],
+            self._max_worker_restarts,
+            sum(map(len, replay.values())),
+        )
+        return True
+
+    def recover_workers(self, metadata: dict) -> bool:
+        """Poll death notifications while the replay buffer waits for terminal groups."""
+        for prompts in self._worker_prompts:
+            for partition_id, uid in list(prompts):
+                tag = metadata.get(partition_id, {}).get(uid)
+                if tag is None or tag.get("status") in ("finished", "failure"):
+                    del prompts[partition_id, uid]
+        now = time.monotonic()
+        if now >= self._next_health_check:
+            for index, worker in enumerate(self.agent_loop_workers):
+                if index not in self._health_probes:
+                    self._health_probes[index] = worker.health.remote()
+                    self._health_probe_started[index] = now
+            self._next_health_check = now + 5
+        if not self._health_probes:
+            return False
+        ready, _ = ray.wait(list(self._health_probes.values()), num_returns=len(self._health_probes), timeout=0)
+        changed = False
+        ready = set(ready)
+        for index, ref in list(self._health_probes.items()):
+            if ref not in ready:
+                if now - self._health_probe_started[index] > 300:
+                    raise TimeoutError(f"Sampler worker {index} health probe timed out; refusing unsafe replay")
+                continue
+            del self._health_probes[index]
+            del self._health_probe_started[index]
+            try:
+                ray.get(ref)
+            except ray.exceptions.ActorDiedError:
+                changed = self._recover_worker(index, metadata) or changed
+            # Other errors (including ActorUnavailableError) propagate. An actor
+            # that is merely unreachable may still write; it is not safe to replay.
+        return changed
 
     @classmethod
     @auto_await
@@ -251,10 +376,18 @@ class AgentLoopManagerTQ(AgentLoopManager):
         Args:
             prompts (TensorDict): Input batch from train or validation dataset.
         """
-        chunkes = prompts.chunk(len(self.agent_loop_workers))
-        ray.get(
-            [
-                worker.generate_sequences.remote(chunk)
-                for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=False)
-            ]
-        )
+        chunks = prompts.chunk(len(self.agent_loop_workers))
+        refs = []
+        for index, (worker, chunk) in enumerate(zip(self.agent_loop_workers, chunks, strict=False)):
+            # Indexing unwraps NonTensorData; TensorDict.get() returns the
+            # tensorclass wrapper, which deliberately rejects bool conversion.
+            validate = chunk["validate"] if "validate" in chunk else False
+            partition_id = "val" if validate else "train"
+            for row in chunk.chunk(len(chunk)):
+                self._worker_prompts[index][partition_id, str(row["uid"][0])] = row.clone()
+            refs.append((index, worker.generate_sequences.remote(chunk)))
+        for index, ref in refs:
+            try:
+                ray.get(ref)
+            except ray.exceptions.ActorDiedError:
+                self._recover_worker(index, tq.kv_list() or {})

@@ -420,14 +420,16 @@ def test_sync_failure_without_trajectories_uses_padding_path_by_default(tq_init,
         _clear_partition(partition_id)
 
 
-def test_sync_all_empty_failures_raise_without_refill(tq_init, partition_id):
+def test_sync_all_empty_failures_are_consumed_without_refill(tq_init, partition_id):
     failures = [PromptSpec(uid=_uid(), status="failure", sessions=0) for _ in range(2)]
     _produce(partition_id, failures).join_and_check()
 
     rb = _make_rb()
     try:
-        with pytest.raises(RuntimeError, match="sync_refill_failed_groups"):
-            rb.sample(global_steps=0, partition_id=partition_id, batch_size=2)
+        batch, metrics = rb.sample(global_steps=0, partition_id=partition_id, batch_size=2)
+        assert batch.keys == []
+        assert metrics["validation/empty_prompt_groups_total"] == 2
+        assert not tq.kv_list(partition_id=partition_id).get(partition_id, {})
     finally:
         _clear_partition(partition_id)
 

@@ -535,3 +535,61 @@ class TestSkipDumpDiskScenarios:
         rs.prepare_data(1, DataProto.from_dict(tensors={"x": torch.tensor([1.0])}))
         dump_file = rs._get_step_dump_dir(1).joinpath("gen_batch.dp")
         assert dump_file.exists() is False
+
+
+@pytest.mark.parametrize("new_uids", [["new-a", "new-b"], ["new-a", "new-b", "new-c"]])
+def test_tq_cache_remaps_grpo_uids_with_interleaved_groups(tmp_path, monkeypatch, new_uids):
+    import transfer_queue as tq
+    from tensordict import TensorDict
+
+    from verl.trainer.ppo.core_algos import AdvantageEstimator
+    from verl.trainer.ppo.v1.utils import compute_advantage_for_multi_trajectories
+    from verl.utils.skip.rollout_skip import RolloutTqSkip
+    from verl.utils.tensordict_utils import assign_non_tensor_stack
+
+    cfg = _minimal_skip_cfg(str(tmp_path))
+    replay = RolloutTqSkip(_local_rollout_config(cfg), cfg)
+    old_uids = ["old-a", "old-b", "old-a", "old-b"]
+    fields = TensorDict({"rm_scores": torch.tensor([[1.0], [0.0], [0.0], [1.0]])}, batch_size=[4])
+    fields["responses"] = torch.nested.as_nested_tensor(
+        [torch.arange(length) for length in (2, 3, 4, 5)], layout=torch.jagged
+    )
+    assign_non_tensor_stack(fields, "uid", old_uids)
+    cache_dir = replay._get_v1_inner_dir(1, 0)
+    cache_dir.mkdir(parents=True)
+    torch.save(
+        {
+            "tensordict": fields,
+            "keys": ["old-a_0_0", "old-b_0_0", "old-a_1_0", "old-b_1_0"],
+            "tags": [{"global_steps": 1, "expected_num_sessions": 2}] * 4,
+            "global_steps": 1,
+        },
+        cache_dir / replay.tq_batch_name,
+    )
+    (cache_dir / replay.meta_name).write_text(json.dumps({"global_steps": 1, "num_trajectories": 4}))
+    writes = []
+    monkeypatch.setattr(tq, "kv_batch_put", lambda **kwargs: writes.append(kwargs))
+    replay.load_dump_data(step=1, new_prompt_uids=new_uids, n=2, global_steps=3)
+
+    loaded = writes[0]["fields"]
+    assert loaded.get("uid").tolist() == [uid for uid in new_uids for _ in range(2)]
+    assert writes[0]["keys"] == [f"{uid}_{session}_0" for uid in new_uids for session in range(2)]
+    expected_indices = [0, 2, 1, 3] + ([0, 2] if len(new_uids) == 3 else [])
+    for row, original_index in zip(loaded["responses"].unbind(), expected_indices, strict=True):
+        assert torch.equal(row, fields["responses"].unbind()[original_index])
+    assert all(tag["min_global_steps"] == tag["max_global_steps"] == 3 for tag in writes[0]["tags"])
+    assert fields.get("uid").tolist() == old_uids
+
+    data = DataProto.from_dict(
+        tensors={"token_level_rewards": loaded["rm_scores"], "response_mask": torch.ones(len(loaded), 1)},
+        non_tensors={"uid": np.array(loaded.get("uid").tolist(), dtype=object)},
+    )
+    result = compute_advantage_for_multi_trajectories(
+        data,
+        writes[0]["keys"],
+        AdvantageEstimator.GRPO,
+        num_repeat=2,
+        config={"grpo_missing_session_reward": 0.0},
+    )
+    expected_signs = [1, -1, -1, 1] + ([1, -1] if len(new_uids) == 3 else [])
+    assert result.batch["advantages"].sign().flatten().tolist() == expected_signs

@@ -168,6 +168,7 @@ class PPOTrainer(ABC):
             replay_buffer_kwargs.update(
                 filter_groups_metric=filter_groups_metric,
                 sync_refill_failed_groups=sync_refill_failed_groups,
+                worker_health_fn=self._recover_sampler_workers,
             )
             if sampler_cls is ReplayBuffer:
                 filter_groups = self.config.algorithm.get("filter_groups", None)
@@ -183,6 +184,12 @@ class PPOTrainer(ABC):
                     max_inflight_gen_batches=max_inflight_gen_batches,
                 )
         return sampler_cls(**replay_buffer_kwargs)
+
+    def _recover_sampler_workers(self, metadata: dict) -> bool:
+        manager = getattr(self, "agent_loop_manager", None)
+        if manager is None or not hasattr(manager, "recover_workers"):
+            return False
+        return manager.recover_workers(metadata)
 
     def _resolve_filter_groups_metric(self) -> str | None:
         """Resolve DAPO's group metric and verify that rollout computes it before sampling."""
@@ -504,11 +511,12 @@ class PPOTrainer(ABC):
 
             # 6. dump rollout generations if enabled
             rollout_data_dir = self.config.trainer.get("rollout_data_dir", None)
-            if rollout_data_dir:
+            if rollout_data_dir and batch.keys:
                 self._log_rollout_data(batch, self.timing_raw, rollout_data_dir)
 
             # 7. cleanup transfer queue
-            tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
+            if batch.keys:
+                tq.kv_clear(keys=batch.keys, partition_id=batch.partition_id)
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
             self.logger.log(data=metrics, step=self.global_steps)
@@ -572,6 +580,14 @@ class PPOTrainer(ABC):
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             self.on_sample_end()
+
+        metrics["training/empty_local_batches_total"] = int(not batch.keys)
+        if not batch.keys:
+            # Keep sample/step lifecycle hooks: colocated rollout replicas may
+            # already be asleep and on_step_end must wake/synchronize them for
+            # the next attempt, even though no optimizer update happened here.
+            logger.warning("Skipping empty training batch at step %d", self.global_steps)
+            return batch
 
         # 2. [OPTIONAL] compute reward score with colocated reward model
         if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -1044,6 +1060,7 @@ class PPOTrainer(ABC):
         session_to_sample_idx: dict[str, int] = {}
         # To avoid failure sessions
         expected_acc_counts: dict[tuple[str, str], int] = {}
+        empty_batches = 0
 
         for batch_dict in self.val_dataloader:
             # 1. put batch to agent loop manager
@@ -1076,6 +1093,10 @@ class PPOTrainer(ABC):
             batch, _ = self.replay_buffer.sample(
                 global_steps=self.global_steps, partition_id="val", batch_size=len(batch)
             )
+            if not batch.keys:
+                empty_batches += 1
+                logger.warning("Skipping empty validation batch at step %d", self.global_steps)
+                continue
 
             # 3. [OPTIONAL] compute reward score with colocated reward model
             if self.reward_loop_manager.reward_loop_worker_handles is None:
@@ -1134,6 +1155,10 @@ class PPOTrainer(ABC):
                         if key != "reward" and key not in reward_extra_info:
                             reward_extra_infos_dict[key].append(None)
                     for key, value in reward_extra_info.items():
+                        if key == "reward":
+                            # rm_scores above is the canonical per-session reward.
+                            # Some agents also include it in diagnostic extra info.
+                            continue
                         if key not in reward_extra_infos_dict:
                             reward_extra_infos_dict[key] = [None] * n_prior
                         reward_extra_infos_dict[key].append(value)
@@ -1194,13 +1219,17 @@ class PPOTrainer(ABC):
                 dump_path=val_data_dir,
             )
 
-        return self._val_metrics_update(
+        metrics = self._val_metrics_update(
             data_sources,
             sample_uids,
             reward_extra_infos_dict,
             sample_turns,
             expected_acc_counts=expected_acc_counts,
+            missing_session_metrics=self.config.trainer.get("v1", {}).get("validation_missing_session_metrics", []),
         )
+        if empty_batches:
+            metrics["validation/empty_batches_total"] = empty_batches
+        return metrics
 
     def _maybe_log_val_generations(self, inputs, outputs, scores):
         """Log a table of validation samples to the configured logger (wandb or swanlab)"""
@@ -1346,12 +1375,14 @@ class PPOTrainer(ABC):
         reward_extra_infos_dict,
         sample_turns,
         expected_acc_counts: dict[tuple[str, str], int] | None = None,
+        missing_session_metrics: list[str] | None = None,
     ) -> dict[str, float]:
         data_src2var2metric2val = process_validation_metrics(
             data_sources,
             sample_uids,
             reward_extra_infos_dict,
             expected_acc_counts=expected_acc_counts,
+            missing_session_metrics=missing_session_metrics,
         )
         metric_dict = {}
         for data_source, var2metric2val in data_src2var2metric2val.items():
@@ -1781,6 +1812,8 @@ class PPOTrainer(ABC):
             num_repeat=self.config.actor_rollout_ref.rollout.n,
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
+            expected_num_sessions=[tag.get("expected_num_sessions") for tag in batch.tags],
+            is_padding=[tag.get("is_padding", False) for tag in batch.tags],
         )
 
         # 4. write nested advantages and returns back to TransferQueue
@@ -1870,6 +1903,18 @@ class PPOTrainer(ABC):
         return batch
 
     def _compute_metrics(self, batch: KVBatchMeta, metrics, timing_raw, global_steps, epoch):
+        metrics.update(
+            {
+                "training/global_step": global_steps,
+                "training/epoch": epoch,
+                "training/skipped_empty_batches_total": int(not batch.keys),
+            }
+        )
+        if not batch.keys:
+            # No token-level tensors exist to fetch or reduce. Raw durations
+            # remain meaningful; do not fabricate loss, reward, or throughput.
+            metrics.update({f"timing_s/{name}": value for name, value in timing_raw.items()})
+            return
         # 1. collect necessary fields from TransferQueue for computing metrics
         non_padding_mask = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
         fields = [
@@ -1936,7 +1981,6 @@ class PPOTrainer(ABC):
         metrics_batch.non_tensor_batch["__num_turns__"] = np.asarray(num_turns_for_metrics, dtype=np.int32)
 
         # 2. compute metrics
-        metrics.update({"training/global_step": global_steps, "training/epoch": epoch})
         metrics.update(
             compute_moe_lb_metrics(
                 metrics_batch=metrics_batch,

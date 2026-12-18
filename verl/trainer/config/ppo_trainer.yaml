@@ -80,6 +80,9 @@ algorithm:
   # Whether to normalize advantages by std (specific to GRPO)
   norm_adv_by_std_in_grpo: True
 
+  # Optional score for missing V1 agent sessions in GRPO statistics; adds no training tokens.
+  grpo_missing_session_reward: null
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 
@@ -233,6 +236,9 @@ trainer:
 
   # V1 trainer mode configs
   v1:
+
+    # Metrics that explicitly score missing validation sessions as zero. Default preserves observed-only metrics.
+    validation_missing_session_metrics: []
 
     # Trainer mode: "sync", "colocate_async", "separate_async"
     trainer_mode: sync

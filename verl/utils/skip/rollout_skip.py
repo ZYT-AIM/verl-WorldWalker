@@ -435,9 +435,11 @@ class RolloutTqSkip(RolloutSkip):
 
         # NestedTensor (jagged prompts/responses) does not support indexing or slicing
         # on dim=0.  Use index_select_tensor_dict which unbinds, selects, and rebuilds.
-        from verl.utils.tensordict_utils import index_select_tensor_dict
+        from verl.utils.tensordict_utils import assign_non_tensor_stack, index_select_tensor_dict
 
         new_fields = index_select_tensor_dict(data, traj_indices)
+        # GRPO groups by the payload uid as well as the TQ key.
+        assign_non_tensor_stack(new_fields, "uid", [uid for uid in new_prompt_uids for _ in range(n)])
 
         # Write trajectory data to TQ
         tq.kv_batch_put(
