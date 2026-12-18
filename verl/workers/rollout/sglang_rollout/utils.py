@@ -160,7 +160,17 @@ def _compact_for_bucket(tensor: torch.Tensor) -> torch.Tensor:
     (e.g. ``[num_experts, ...]`` ``gate_up_proj``/``qkv``) while the actor params and rollout
     weights are both already resident. Skip the clone when the tensor already owns its storage.
     """
-    return tensor.clone() if tensor._base is not None else tensor
+    if tensor._base is None and tensor.is_contiguous():
+        return tensor
+    out = torch.empty_like(tensor, memory_format=torch.contiguous_format)
+    if tensor.dim() == 0 or tensor.shape[0] <= 1:
+        out.copy_(tensor)
+        return out
+    row_bytes = max(1, tensor.element_size() * tensor.numel() // tensor.shape[0])
+    rows_per_chunk = max(1, (256 * 1024 * 1024) // row_bytes)
+    for start in range(0, tensor.shape[0], rows_per_chunk):
+        out[start : start + rows_per_chunk].copy_(tensor[start : start + rows_per_chunk])
+    return out
 
 
 async def get_named_tensor_buckets(

@@ -40,6 +40,34 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+async def _await_sglang_generation(generation_ref) -> TokenOutput:
+    """Propagate caller cancellation across Ray, then wait for backend cleanup.
+
+    Cancelling an ObjectRef's asyncio Future does not cancel its actor task. Keep
+    that Future alive so an episode timeout cannot race replica memory release.
+    """
+    result = asyncio.ensure_future(generation_ref)
+    try:
+        return await asyncio.shield(result)
+    except asyncio.CancelledError:
+        ray.cancel(generation_ref, force=False, recursive=False)
+        while not result.done():
+            try:
+                await asyncio.shield(result)
+            except asyncio.CancelledError:
+                # Another timeout/cancel must not interrupt the backend drain.
+                continue
+            except Exception:
+                break
+        if not result.cancelled():
+            # Consume Ray's TaskCancelledError (or a backend failure) without
+            # changing the caller's cancellation into an ordinary generation.
+            error = result.exception()
+            if error is not None and not isinstance(error, ray.exceptions.TaskCancelledError):
+                logger.warning("SGLang generation failed while draining cancellation: %s", error)
+        raise
+
+
 class LLMServerClient:
     """
     A class to manage multiple OpenAI compatible LLM servers. This class provides
@@ -147,7 +175,7 @@ class LLMServerClient:
             priority_kwargs = (
                 {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
             )
-            output: TokenOutput = await server.generate.remote(
+            generation_ref = server.generate.remote(
                 request_id=self._vllm_request_id(request_id),  # use new request_id for each turn
                 prompt_ids=prompt_ids,
                 sampling_params=sampling_params,
@@ -157,6 +185,10 @@ class LLMServerClient:
                 **priority_kwargs,
                 **kwargs,
             )
+            if self.config.actor_rollout_ref.rollout.name == "sglang":
+                output = await _await_sglang_generation(generation_ref)
+            else:
+                output = await generation_ref
             global_steps = output.extra_fields.get("global_steps")
             output.extra_fields.setdefault("min_global_steps", global_steps)
             output.extra_fields.setdefault("max_global_steps", global_steps)

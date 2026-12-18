@@ -980,6 +980,12 @@ class MegatronEngine(BaseEngine):
 
     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
         peft_config = None
+        export_kwargs = {}
+        # Older Megatron Bridge versions do not expose per-expert streaming.
+        if kwargs.get("stream_grouped_experts_per_expert", False) and (
+            "stream_grouped_experts_per_expert" in inspect.signature(self.bridge.export_hf_weights).parameters
+        ):
+            export_kwargs["stream_grouped_experts_per_expert"] = True
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
         adapter_only = base_sync_done and non_merge_lora_sync
         if non_merge_lora_sync:
@@ -995,9 +1001,10 @@ class MegatronEngine(BaseEngine):
                     self.module,
                     conversion_tasks=conversion_tasks,
                     merge_adapter_weights=False,
+                    **export_kwargs,
                 )
                 if non_merge_lora_sync
-                else self.bridge.export_hf_weights(self.module, conversion_tasks=conversion_tasks)
+                else self.bridge.export_hf_weights(self.module, conversion_tasks=conversion_tasks, **export_kwargs)
             )
 
         # QAT: process weights through QATWeightExporter for quantized weight sync to vLLM

@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -26,8 +27,8 @@ import sglang.srt.entrypoints.engine
 import torch
 from packaging import version
 from ray.actor import ActorHandle
+from sglang.srt.entrypoints.engine import Engine
 from sglang.srt.entrypoints.http_server import (
-    Engine,
     ServerArgs,
     _GlobalState,
     app,
@@ -35,6 +36,7 @@ from sglang.srt.entrypoints.http_server import (
 )
 from sglang.srt.managers.io_struct import (
     ContinueGenerationReqInput,
+    FlushCacheReqInput,
     GenerateReqInput,
     PauseGenerationReqInput,
     ReleaseMemoryOccupationReqInput,
@@ -68,6 +70,17 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 visible_devices_keyword = get_visible_devices_keyword()
+
+
+async def _finish_cleanup(awaitable):
+    """Finish request cleanup even if the owning actor task is cancelled again."""
+    task = asyncio.ensure_future(awaitable)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
 
 
 def _extract_prompt_logprobs_sglang(
@@ -263,7 +276,17 @@ class SGLangHttpServer:
         os.environ["LD_LIBRARY_PATH"] = f"{cu12_lib}:{existing}" if existing else cu12_lib
         logger.info(f"Prepended {cu12_lib} to LD_LIBRARY_PATH for NIXL/UCX dlopen.")
 
+    def _configure_health_endpoint(self):
+        """Keep readiness probes from generating work during rollout memory offload."""
+        if self.config.free_cache_engine:
+            # /health generates a token by default in SGLang. Such background
+            # work can enter between the idle ACK and memory release. This is
+            # process-local to the rollout actor; model execution is checked by
+            # normal rollouts, while /health remains a readiness check.
+            os.environ["SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION"] = "0"
+
     async def launch_server(self, master_address: str = None, master_port: int = None):
+        self._configure_health_endpoint()
         if self._disaggregation_role != "null":
             self._prepend_cu12_lib_to_ld_library_path()
 
@@ -374,8 +397,10 @@ class SGLangHttpServer:
         #      from CPU before applying the latest trainer weights via IPC.
         # Without this, sleep() releases GPU memory but update_weights() cannot restore
         # the weight buffers, causing OOM when training tries to use the freed memory.
-        args["enable_weights_cpu_backup"] = (
-            self.rollout_mode in (RolloutMode.COLOCATED, RolloutMode.HYBRID) or self.model_config.lora_rank > 0
+        args.setdefault(
+            "enable_weights_cpu_backup",
+            self.config.free_cache_engine
+            and (self.rollout_mode in (RolloutMode.COLOCATED, RolloutMode.HYBRID) or self.model_config.lora_rank > 0),
         )
 
         if self._disaggregation_role != "null":
@@ -410,12 +435,17 @@ class SGLangHttpServer:
         sglang.srt.entrypoints.engine._set_envs_and_config = _set_envs_and_config
         os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
         server_args = ServerArgs(**args)
-        self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = Engine._launch_subprocesses(
+        launch_subprocesses = getattr(Engine, "_launch_subprocesses", None)
+        if launch_subprocesses is None:
+            launch_subprocesses = sglang.srt.entrypoints.engine._launch_subprocesses
+        self.tokenizer_manager, self.template_manager, self.scheduler_info, *_ = launch_subprocesses(
             server_args=server_args,
             init_tokenizer_manager_func=sglang.srt.entrypoints.engine.init_tokenizer_manager,
             run_scheduler_process_func=sglang.srt.entrypoints.engine.run_scheduler_process,
             run_detokenizer_process_func=sglang.srt.entrypoints.engine.run_detokenizer_process,
         )
+        if isinstance(self.scheduler_info, list | tuple):
+            self.scheduler_info = self.scheduler_info[0]
 
         # In multi-node cases, non-zero rank nodes should not launch http server.
         if self.node_rank > 0:
@@ -473,6 +503,8 @@ class SGLangHttpServer:
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
 
+        await self._wait_for_scheduler_idle()
+
         # When using LoRA as adapter (merge=False), only release kv_cache —
         # keep base weights in GPU so we only need to sync adapter deltas.
         # Mirrors the vLLM sleep() pattern in vllm_async_server.py.
@@ -500,6 +532,7 @@ class SGLangHttpServer:
         """Release only kv_cache GPU memory, keeping model weights intact."""
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
+        await self._wait_for_scheduler_idle()
         obj = ReleaseMemoryOccupationReqInput(tags=["kv_cache"])
         await self.tokenizer_manager.release_memory_occupation(obj, None)
 
@@ -510,6 +543,53 @@ class SGLangHttpServer:
         obj = ResumeMemoryOccupationReqInput(tags=["kv_cache"])
         await self.tokenizer_manager.resume_memory_occupation(obj, None)
         await self.tokenizer_manager.flush_cache()
+
+    async def _wait_for_scheduler_idle(self, timeout: float = 60.0):
+        """Wait for scheduler batch cleanup before releasing GPU memory.
+
+        A terminal token/abort ACK can precede the next scheduler iteration that
+        clears cur_batch/last_batch. Flush is an acknowledged, non-asserting idle
+        check; memory release itself asserts and can kill the whole scheduler.
+        """
+        # Hybrid startup sleeps before the first generation, with server warmup
+        # disabled. The raw communicator does not start the receive loop, so its
+        # ACK would otherwise wait forever before release_memory_occupation()
+        # gets a chance to start that loop. This bootstrap is idempotent.
+        self.tokenizer_manager.auto_create_handle_loop()
+        deadline = asyncio.get_running_loop().time() + timeout
+        while True:
+            # The public flush_cache() returns only DP rank zero's response.
+            # Check every scheduler and never cancel a communicator RPC midway.
+            flush_task = asyncio.ensure_future(self.tokenizer_manager.flush_cache_communicator(FlushCacheReqInput()))
+            try:
+                responses = await asyncio.shield(flush_task)
+            except asyncio.CancelledError:
+                await _finish_cleanup(flush_task)
+                raise
+            if responses and all(response.success for response in responses):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError("SGLang scheduler did not become idle; refusing to release GPU memory")
+            await asyncio.sleep(0.05)
+
+    async def _abort_request_and_drain(self, request_id: str):
+        """Abort only this request and wait for the scheduler's terminal ACK."""
+        manager = self.tokenizer_manager
+        state = manager.rid_to_state.get(request_id)
+        # _send_one_request sends and registers state without an intervening
+        # await. The cancelled generator cannot enqueue work after this point.
+        if state is None:
+            return
+        if not state.finished:
+            manager.abort_request(request_id)
+        while not state.finished:
+            await state.event.wait()
+            if not state.finished:
+                state.event.clear()
+        # SGLang removes finished running requests, but its queued AbortReq
+        # handler leaves a finished state behind. Remove only our exact state.
+        if manager.rid_to_state.get(request_id) is state:
+            del manager.rid_to_state[request_id]
 
     async def generate(
         self,
@@ -539,7 +619,7 @@ class SGLangHttpServer:
                 bootstrap_port=self._disaggregation_bootstrap_port,
                 bootstrap_room=room,
             )
-            decode_coro = decode_peer.generate.remote(
+            decode_ref = decode_peer.generate.remote(
                 prompt_ids,
                 dict(sampling_params),
                 f"{request_id}_D",
@@ -549,7 +629,15 @@ class SGLangHttpServer:
                 bootstrap_port=self._disaggregation_bootstrap_port,
                 bootstrap_room=room,
             )
-            _, decode_output = await asyncio.gather(prefill_coro, decode_coro)
+            prefill_task = asyncio.create_task(prefill_coro)
+            decode_task = asyncio.ensure_future(decode_ref)
+            try:
+                _, decode_output = await asyncio.gather(asyncio.shield(prefill_task), asyncio.shield(decode_task))
+            except asyncio.CancelledError:
+                prefill_task.cancel()
+                ray.cancel(decode_ref, force=False, recursive=False)
+                await _finish_cleanup(asyncio.gather(prefill_task, decode_task, return_exceptions=True))
+                raise
             return decode_output
 
         # TODO(@wuxibin): switch to `/generate` http endpoint once multi-modal support ready.
@@ -590,7 +678,9 @@ class SGLangHttpServer:
             return_logprob = True
 
         request = {
-            "rid": request_id,
+            # SGLang abort matches rid prefixes. Fixed-width stable ids isolate
+            # caller ids "a"/"ab" while retaining full_determinism's stable id.
+            "rid": hashlib.sha256(request_id.encode()).hexdigest(),
             "input_ids": prompt_ids,
             "sampling_params": sampling_params,
             "return_logprob": return_logprob,
@@ -625,7 +715,14 @@ class SGLangHttpServer:
             "sglang_generate",
             state_lane_id=ray.get_runtime_context().get_actor_name(),
         ):
-            output = await self.tokenizer_manager.generate_request(generate_request, None).__anext__()
+            generator = self.tokenizer_manager.generate_request(generate_request, None)
+            try:
+                output = await generator.__anext__()
+            except asyncio.CancelledError:
+                await _finish_cleanup(self._abort_request_and_drain(generate_request.rid))
+                raise
+            finally:
+                await _finish_cleanup(generator.aclose())
         meta_info = output.get("meta_info", {})
         finish_reason = meta_info.get("finish_reason")
         finish_reason = finish_reason["type"] if finish_reason else None
@@ -821,6 +918,8 @@ class SGLangReplica(RolloutReplica):
                     "env_vars": {
                         **{var: "1" for var in get_platform().ray_noset_envvars()},
                         **get_platform().rollout_env_vars(),
+                        # CUDA may enumerate devices while importing SGLang, before __init__.
+                        visible_devices_keyword: node_cuda_visible_devices,
                     }
                 },
                 name=name,
